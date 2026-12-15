@@ -19,7 +19,7 @@ use crate::da::DownloadProtocolExt;
 #[cfg(feature = "exploits")]
 use crate::da::extensions::{self, RpmbInfo};
 use crate::da::protocol::{DataType, NOOP_PROGRESS, PacketHeader};
-use crate::da::storage::{get_aux_gpt_parts, get_gpt_parts};
+use crate::da::storage::{add_gpt_parts, get_aux_gpt_parts, get_gpt_parts};
 use crate::da::xml::cmd::{
     BootTo,
     CMD_DOWNLOAD_FILE,
@@ -27,6 +27,7 @@ use crate::da::xml::cmd::{
     CMD_START,
     HostSupportedCommands,
     NotifyInitHw,
+    ReadPartitionTable,
     SetHostInfo,
     SetRuntimeParameter,
     XmlCmdLifetime,
@@ -72,7 +73,7 @@ use crate::traits::{
 use crate::utils::hash::HashType;
 #[cfg(feature = "exploits")]
 use crate::utils::hash::hash;
-use crate::utils::xml::{get_tag, get_tag_usize};
+use crate::utils::xml::{get_tag, get_tag_hex, get_tag_usize};
 use crate::{
     AuthManager,
     BootMode,
@@ -80,6 +81,7 @@ use crate::{
     DeviceLog,
     DownloadProtocol,
     Error,
+    Partition,
     PlProtocol,
     Result,
     SignData,
@@ -330,6 +332,47 @@ impl Xml {
         Ok(String::from_utf8_lossy(&buffer).into_owned())
     }
 
+    /// Asks the DA for its partition table.
+    ///
+    /// Some stock DAs never answer a named `READ-PARTITION` upload
+    /// (e.g. for `PGPT`), but happily upload their internal partition
+    /// table to a memory target, like they do for `GET-HW-INFO`.
+    /// Returns `None` if the DA does not support the command or the
+    /// response cannot be parsed, so callers can fall back to GPT.
+    fn read_partition_table<P: MtkPort>(
+        &mut self,
+        port: &mut P,
+        storage: &StorageKind,
+    ) -> Option<Vec<Partition>> {
+        xmlcmd!(self, port, ReadPartitionTable).ok()?;
+
+        let response = self.get_upload_file_resp(port).ok()?;
+        self.lifetime_ack(port, XmlCmdLifetime::CmdEnd).ok()?;
+
+        let user_section = storage.get_user_part();
+        let mut parts = Vec::new();
+
+        for entry in response.split("<pt>") {
+            let entry = format!("<pt>{entry}");
+            let Ok(name) = get_tag::<String>(&entry, "name") else { continue };
+            let Ok(start) = get_tag_hex::<u64>(&entry, "start") else { continue };
+            let Ok(size) = get_tag_hex::<u64>(&entry, "size") else { continue };
+
+            // The synthetic aux/GPT partitions are added by the caller.
+            if size == 0
+                || ["preloader", "preloader_backup", "pgpt", "sgpt"]
+                    .iter()
+                    .any(|n| name.eq_ignore_ascii_case(n))
+            {
+                continue;
+            }
+
+            parts.push(Partition::new(&name, size, start, user_section));
+        }
+
+        if parts.is_empty() { None } else { Some(parts) }
+    }
+
     /// Perform a (fake) file system operation
     /// This is used in SPFT for asking the tool to do stuff like creating directories,
     /// checking file existence, etc.
@@ -467,21 +510,35 @@ impl Xml {
 
         self.ack(port, None)?;
 
-        let resp = self.read_data(port)?;
-        let resp = String::from_utf8_lossy(&resp);
+        // The device may need a while to prepare the file being uploaded
+        // (e.g. on the first real flash read), so wait for the size
+        // response with the long timeout, like the transfer loop below.
+        port.set_timeout(MAX_TIMEOUT)?;
 
-        let size = {
+        let size = (|| -> Result<u64> {
+            let resp = self.read_data(port)?;
+            let resp = String::from_utf8_lossy(&resp);
+
             let trimmed = resp.trim_end_matches('\0').trim();
             let hex = trimmed.strip_prefix("OK@0x").ok_or(ProtocolError::InvalidResponseFormat)?;
 
-            u64::from_str_radix(hex, 16).map_err(|_| ProtocolError::InvalidResponseFormat)?
+            Ok(u64::from_str_radix(hex, 16).map_err(|_| ProtocolError::InvalidResponseFormat)?)
+        })();
+
+        let size = match size {
+            Ok(size) => size,
+            Err(e) => {
+                let _ = port.set_timeout(MIN_TIMEOUT);
+                return Err(e);
+            }
         };
 
-        self.ack(port, None)?;
+        if let Err(e) = self.ack(port, None) {
+            let _ = port.set_timeout(MIN_TIMEOUT);
+            return Err(e);
+        }
 
         let mut bytes_received = 0u64;
-
-        port.set_timeout(MAX_TIMEOUT)?;
 
         let result = 'upload: {
             while bytes_received < size {
@@ -870,7 +927,13 @@ impl DownloadProtocol for Xml {
         let parts = if !storage.kind().is_nand() {
             let aux = get_aux_gpt_parts(&storage);
             let mut parts = aux.to_vec();
-            let mut gpt_parts = get_gpt_parts(self, port, &storage);
+            let mut gpt_parts = match self.read_partition_table(port, &storage) {
+                Some(table_parts) => add_gpt_parts(&storage, table_parts),
+                None => {
+                    debug!("DA partition table unavailable, falling back to GPT");
+                    get_gpt_parts(self, port, &storage)
+                }
+            };
 
             parts.append(&mut gpt_parts);
             parts

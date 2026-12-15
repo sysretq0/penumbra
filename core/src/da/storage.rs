@@ -2,6 +2,8 @@
     SPDX-License-Identifier: AGPL-3.0-or-later
     SPDX-FileCopyrightText: 2026 Shomy
 */
+use log::warn;
+
 use crate::da::NOOP_PROGRESS;
 use crate::storage::gpt::GPT_SIZE;
 use crate::{DownloadProtocol, Gpt, MtkPort, Partition, Storage, StorageKind};
@@ -44,14 +46,18 @@ pub(super) fn get_gpt_parts<P: MtkPort, D: DownloadProtocol>(
     for gpt_name in ["PGPT", "SGPT"] {
         let mut data = Vec::new();
 
-        if proto.read_partition(port, gpt_name, &mut data, NOOP_PROGRESS).is_ok()
-            && let Ok(gpt) = Gpt::from_bytes(&data)
-        {
-            parts = gpt.to_partitions(storage);
+        match proto.read_partition(port, gpt_name, &mut data, NOOP_PROGRESS) {
+            Ok(()) => match Gpt::from_bytes(&data) {
+                Ok(gpt) => {
+                    parts = gpt.to_partitions(storage);
 
-            if !parts.is_empty() {
-                break;
-            }
+                    if !parts.is_empty() {
+                        break;
+                    }
+                }
+                Err(e) => warn!("Failed to parse {gpt_name}: {e}"),
+            },
+            Err(e) => warn!("Failed to read {gpt_name}: {e}"),
         }
     }
 
